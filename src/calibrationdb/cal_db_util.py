@@ -1087,6 +1087,31 @@ class CalibrationDatabase:
             comment = _comment(p.name)
             uid = prefix + p.name
             mid = hashlib.md5(uid.encode()).hexdigest()
+
+            # Back in the CSV after a delete: the soft-deleted row still holds
+            # the MID/UID, so revive it instead of inserting a second one.
+            cur.execute('SELECT MID, Value, PreviousValues FROM calibration '
+                        'WHERE Name = ? AND Deleted = 1', (p.name,))
+            deleted_row = cur.fetchone()
+            if deleted_row:
+                d_mid, d_value, d_prev = deleted_row
+                prev_values = f"{d_prev};{d_value}" if d_prev else (d_value or '')
+                cur.execute('''
+                    UPDATE calibration
+                    SET Value = ?, COMMENT = ?, DataType = ?, Unit = ?, Size = ?,
+                        Min = ?, Max = ?, Description = ?, ModifiedDateTime = ?,
+                        ModificationComment = ?, PreviousValues = ?, Deleted = 0,
+                        Who = ?, Users = ?, Source = ?, CsvFile = COALESCE(?, CsvFile)
+                    WHERE MID = ?
+                ''', (p.value, p.comment, p.datatype, p.unit, p.size,
+                      p.min_val, p.max_val, p.description, datetime.now().isoformat(),
+                      comment, prev_values, p.who, p.users, p.source, p.file, d_mid))
+                self._insert_history(cur, p.name, 'add',
+                                     new_value=p.value, new_comment=p.comment,
+                                     sync_comment=comment)
+                applied_added.append(p.name)
+                continue
+
             try:
                 cur.execute('''
                     INSERT INTO calibration
@@ -1190,13 +1215,13 @@ class CalibrationDatabase:
         meta_updated = [m['name'] for m in diff.get('meta_only', [])]
         if dry_run:
             return added, changed, deleted, meta_updated
-        _, _, _, applied_meta = self.apply_changes(
-            diff, prefix=prefix, sync_comment=sync_comment)
+        # report what was applied (a conflicting add is skipped, not added)
+        applied = self.apply_changes(diff, prefix=prefix, sync_comment=sync_comment)
         if csv_file is None:
             self.store_file_hashes()
         else:
             self.store_csv_hash(csv_file)
-        return added, changed, deleted, applied_meta
+        return applied
 
     @staticmethod
     def _csv_hash(csv_path):
